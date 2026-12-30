@@ -150,18 +150,14 @@ fn recovery_apis(
     Ok(((api != GraphicsApi::Auto).then_some(api), fallback))
 }
 
-/// A device can open under Auto and then fail when applying VSync.
-/// Continue after the backend that actually opened, including WARP.
-fn after_failed_attempt(
-    picked: GraphicsApi,
-    requested: GraphicsApi,
-    opened: Option<GraphicsApi>,
-) -> &'static [GraphicsApi] {
+/// After leaving Exclusive, give Vulkan one retry for a driver reset.
+/// A backend that opens but cannot present fails the same way as one that never opens.
+fn after_failed_attempt(first: GraphicsApi) -> &'static [GraphicsApi] {
     use GraphicsApi::{Auto, Dx12, OpenGl, Vulkan};
-    match (picked, opened.unwrap_or(requested)) {
-        (Auto, Vulkan | Auto) => &[Dx12, OpenGl],
-        (Auto, Dx12) => &[OpenGl],
-        _ => &[],
+    match first {
+        Vulkan | Auto => &[Vulkan, Dx12, OpenGl],
+        Dx12 => &[OpenGl],
+        OpenGl => &[],
     }
 }
 
@@ -239,7 +235,15 @@ impl Loading {
     /// build the renderer under the loading overlay, then keep drawing and handling
     /// Escape until that worker finishes. Leave a browsable title responsive (#21696).
     fn poll_handoff(&mut self, event_loop: &ActiveEventLoop) -> Result<Option<Loaded>> {
-        if self.menu.reload_packs || !self.ready_for_handoff() {
+        // Don't transfer a swapchain that is still retrying a display change.
+        if self.menu.reload_packs
+            || !self.ready_for_handoff()
+            || (cfg!(windows)
+                && self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| !r.suspended && r.surface_needs_configure()))
+        {
             return Ok(None);
         }
         if !self.world_resources_done() {
@@ -420,19 +424,14 @@ impl Loading {
         let Some(renderer) = &self.renderer else {
             return false;
         };
-        if renderer.device_lost() {
+        if renderer.device_lost() || renderer.surface_recovery_failed() {
             return true;
         }
-        let exclusive = exclusive_start(&self.settings, std::env::consts::OS);
         // Exercise the real recovery path once, after the menu applied Exclusive.
-        let force_loss = exclusive
-            && self.device_recoveries == 0
+        self.device_recoveries == 0
             && self.gui.is_some()
-            && std::env::var("HORIZON_TEST_LOSE_DEVICE").as_deref() == Ok("1");
-        force_loss
-            || (cfg!(windows)
-                && (exclusive || self.device_recoveries > 0)
-                && renderer.surface_needs_configure())
+            && exclusive_start(&self.settings, std::env::consts::OS)
+            && std::env::var("HORIZON_TEST_LOSE_DEVICE").as_deref() == Ok("1")
     }
 
     /// Rebuilds the renderer on a new device after its own was lost, as `Game::recover_device`
@@ -447,7 +446,13 @@ impl Loading {
             loaded.renderer_upload = None;
         }
         self.world_renderer_time = None;
-        let lost = self.renderer.take().and_then(|old| old.graphics_api());
+        let lost = self.renderer.take().and_then(|old| {
+            if self.menu.left_exclusive || exclusive_start(&self.settings, std::env::consts::OS) {
+                old.active_backend()
+            } else {
+                old.graphics_api()
+            }
+        });
         let renderer = self.rebuild_after_loss(event_loop, lost, |loading, window, api| {
             let (atlas, panorama) = match &loading.gui {
                 Some(gui) => (&gui.atlas, Some(&gui.panorama)),
@@ -518,49 +523,55 @@ impl Loading {
             };
             create_window(event_loop, size, fullscreen, options.offscreen)
         };
-        let mut checked = |api| {
-            let next = |opened| after_failed_attempt(picked, api, opened);
+        let single_backend =
+            fresh && picked == GraphicsApi::Auto && std::env::var_os("WGPU_BACKEND").is_none();
+        let mut checked = |api| -> Result<Renderer> {
             // A lost swapchain can still own the old HWND (#25592). After
             // Exclusive, start each attempt on a clean window (#31915).
             #[cfg(windows)]
             let window = {
                 let current = if fresh {
-                    recreate().map_err(|e| (&[] as &[GraphicsApi], e))?
+                    recreate()?
                 } else {
                     old_window.clone()
                 };
-                RendererWindow::startup(current, &mut recreate)
+                let mut window = RendererWindow::startup(current, &mut recreate);
+                window.single_backend = single_backend;
+                window
             };
             #[cfg(not(windows))]
             let window = old_window.clone().into();
-            let mut renderer = build(self, window, api).map_err(|e| (next(None), e))?;
+            let mut renderer = build(self, window, api)?;
             renderer.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
             if cfg!(windows) && (renderer.surface_needs_configure() || renderer.device_lost()) {
-                return Err((
-                    next(renderer.active_backend()),
-                    "the recovered graphics device cannot present to the window".into(),
-                ));
+                return Err("the recovered graphics device cannot present to the window".into());
             }
             Ok(renderer)
         };
-        let mut renderer = recover_renderer_with_retry(
-            preferred,
-            fallback,
-            &DEVICE_RECOVERY_RETRY_DELAYS,
-            std::thread::sleep,
-            Renderer::graphics_api,
-            &mut checked,
-        );
-        if fresh && let Err((remaining, _)) = &renderer {
-            for &api in *remaining {
-                log::warn!("Horizon: windowed recovery failed; trying {}", api.name());
-                renderer = checked(api);
-                if renderer.is_ok() {
+        let renderer = if single_backend {
+            let first = preferred.unwrap_or(GraphicsApi::Vulkan);
+            let mut result = checked(first);
+            for &api in after_failed_attempt(first) {
+                if result.is_ok() {
                     break;
                 }
+                if api == first {
+                    std::thread::sleep(DEVICE_RECOVERY_RETRY_DELAYS[0]);
+                }
+                log::warn!("Horizon: windowed recovery failed; trying {}", api.name());
+                result = checked(api);
             }
-        }
-        let renderer = renderer.map_err(|(_, e)| e)?;
+            result
+        } else {
+            recover_renderer_with_retry(
+                preferred,
+                fallback,
+                &DEVICE_RECOVERY_RETRY_DELAYS,
+                std::thread::sleep,
+                Renderer::graphics_api,
+                checked,
+            )
+        }?;
         let window = renderer
             .surface_window()
             .cloned()
@@ -612,8 +623,7 @@ impl Loading {
             renderer.release_surface();
         }
         self.apply_menu_settings();
-        // Recovery uses the bundle above. Reusing the failed surface here
-        // could leave a fatal artwork error even after recovery succeeds.
+        // Recovery builds the title with the bundle above on the new device.
         if self.needs_recovery() {
             return;
         }
@@ -814,17 +824,20 @@ impl Loading {
         };
         let renderer = startup::time("renderer.world", || -> Result<Renderer> {
             let window = self.window.clone().ok_or("window closed")?;
-            match build(self, window.into(), previous.as_ref(), Some(prepared), api) {
-                // The loading screen's device was lost under it: start over on a new one.
+            let lost = match build(self, window.into(), previous.as_ref(), Some(prepared), api) {
+                Ok(renderer) if cfg!(windows) && renderer.device_lost() => {
+                    renderer.active_backend()
+                }
                 Err(e) if previous.as_ref().is_some_and(Renderer::device_lost) => {
                     log::warn!("Horizon: rebuilding the world renderer: {e}");
-                    let lost = previous.take().and_then(|old| old.graphics_api());
-                    self.rebuild_after_loss(event_loop, lost, |loading, window, api| {
-                        build(loading, window, None, None, api)
-                    })
+                    previous.as_ref().and_then(Renderer::graphics_api)
                 }
-                built => built,
-            }
+                built => return built,
+            };
+            drop(previous.take());
+            self.rebuild_after_loss(event_loop, lost, |loading, window, api| {
+                build(loading, window, None, None, api)
+            })
         })?;
         log::info!(
             "Horizon: world renderer ready after {} ms",
@@ -1152,16 +1165,11 @@ mod tests {
     #[test]
     fn auto_moves_on_when_the_last_rebuild_opens_but_cannot_present() {
         use GraphicsApi::{Auto, Dx12, OpenGl, Vulkan};
-        let (preferred, fallback) = recovery_apis(0, Some(Vulkan), Auto).unwrap();
+        let (preferred, _) = recovery_apis(0, Some(Vulkan), Auto).unwrap();
         assert_eq!(preferred, Some(Vulkan));
-        assert_eq!(
-            after_failed_attempt(Auto, fallback, Some(Vulkan)),
-            &[Dx12, OpenGl]
-        );
-        assert_eq!(after_failed_attempt(Auto, fallback, Some(Dx12)), &[OpenGl]);
-        assert!(after_failed_attempt(Auto, fallback, Some(OpenGl)).is_empty());
-        assert_eq!(after_failed_attempt(Auto, Dx12, None), &[OpenGl]);
-        assert!(after_failed_attempt(Vulkan, Vulkan, Some(Vulkan)).is_empty());
+        assert_eq!(after_failed_attempt(Vulkan), &[Vulkan, Dx12, OpenGl]);
+        assert_eq!(after_failed_attempt(Dx12), &[OpenGl]);
+        assert!(after_failed_attempt(OpenGl).is_empty());
     }
 
     #[test]

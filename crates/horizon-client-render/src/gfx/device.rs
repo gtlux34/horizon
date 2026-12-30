@@ -365,6 +365,8 @@ pub struct RendererWindow<'a> {
     current: Target,
     recreate: Option<&'a mut dyn FnMut() -> Result<Arc<Window>>>,
     replace: bool,
+    /// Exclusive recovery steps through Auto itself, including failures after opening.
+    pub single_backend: bool,
 }
 
 impl From<Arc<Window>> for RendererWindow<'_> {
@@ -373,6 +375,7 @@ impl From<Arc<Window>> for RendererWindow<'_> {
             current: Target::Native(current),
             recreate: None,
             replace: false,
+            single_backend: false,
         }
     }
 }
@@ -384,6 +387,7 @@ impl<'a> RendererWindow<'a> {
             current: Target::Texture(size),
             recreate: None,
             replace: false,
+            single_backend: false,
         }
     }
 
@@ -451,9 +455,11 @@ pub(super) async fn open_device(
     // on it), and a watchdog ends the start instead of leaving the boot screen forever.
     let timeout = device_open_timeout();
     let searched = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    *CHOICE.lock().unwrap_or_else(|e| e.into_inner()) =
-        api_choice(api, GraphicsApi::from_env(), wgpu_backend);
-    let effective_api = api.with_env();
+    let env = (!window.single_backend)
+        .then(GraphicsApi::from_env)
+        .flatten();
+    *CHOICE.lock().unwrap_or_else(|e| e.into_inner()) = api_choice(api, env, wgpu_backend);
+    let effective_api = env.unwrap_or(api);
     let active_api = Arc::new(std::sync::Mutex::new(effective_api));
     let active_for_timeout = active_api.clone();
     let searched_for_timeout = searched.clone();
@@ -475,7 +481,15 @@ pub(super) async fn open_device(
             panic!("{message}");
         },
     );
-    let opened = open_device_search(window, offscreen, wgpu_backend, api, needs, &active_api).await;
+    let opened = open_device_search(
+        window,
+        offscreen,
+        wgpu_backend,
+        effective_api,
+        needs,
+        &active_api,
+    )
+    .await;
     searched.store(true, std::sync::atomic::Ordering::Release);
     if opened.is_ok() {
         super::safe_start::clear_watchdog_hang();
@@ -493,19 +507,21 @@ async fn open_device_search(
     needs: surface_setup::DeviceNeeds,
     active_api: &std::sync::Mutex<GraphicsApi>,
 ) -> Result<Opened> {
-    let effective_api = api.with_env();
     let tries = device_search(
-        effective_api,
+        api,
         std::env::consts::OS,
         // The machine's: the x64 build emulated on a Windows ARM64 PC has its GPU too (#7513).
         horizon_system::machine_arch(),
         wgpu_backend,
+        window.single_backend,
     );
     // WGPU_BACKEND chooses the backend itself, so its choice is explicit for the guard.
     let policy_api = if wgpu_backend {
         GraphicsApi::Vulkan
+    } else if window.single_backend {
+        GraphicsApi::Auto
     } else {
-        effective_api
+        api
     };
     let mut first = None;
     for (order, allow_cpu) in tries {
@@ -593,10 +609,11 @@ pub(crate) fn device_search(
     os: &str,
     arch: &str,
     wgpu_backend: bool,
+    single_backend: bool,
 ) -> Vec<(Vec<wgpu::Backends>, bool)> {
     let chosen = backend_order(api, os, arch, wgpu_backend);
     let mut tries = vec![(chosen.clone(), false)];
-    if chosen != [wgpu::Backends::DX12] {
+    if !single_backend && chosen != [wgpu::Backends::DX12] {
         let others: Vec<_> = backend_order(GraphicsApi::Auto, os, arch, wgpu_backend)
             .into_iter()
             .filter(|b| !chosen.contains(b))
