@@ -402,6 +402,7 @@ fn living_pose_matches(
 }
 
 /// Whether any enabled listener can edit this entity type (or the native target was patched).
+// hidden: game-side render preflight; exposed only through __private for the renderer.
 #[doc(hidden)]
 pub fn living_model_pose_listened(entity: &str) -> bool {
     let hook = HookId::LivingModelPosed;
@@ -421,6 +422,7 @@ pub fn living_model_pose_listened(entity: &str) -> bool {
 
 /// Run the native pose target only if this exact layer has a listener or a native mixin.
 /// The selection is process-local; the published event and WASM wire stay unchanged.
+// hidden: game-side dispatch scope preserving owner routing and the existing public hook wire.
 #[doc(hidden)]
 pub fn with_living_model_pose_listeners<R>(
     entity: &str,
