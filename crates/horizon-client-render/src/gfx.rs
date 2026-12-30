@@ -7407,12 +7407,14 @@ impl Renderer {
         surface_setup::log_configured(config, None);
         Ok(())
     }
-    /// DXGI can lose the swapchain even on a resize. Never acquire from
-    /// that surface until a configure succeeds (#31915).
+    /// Startup must reject a failed resize or VSync change too: DXGI can
+    /// lose the swapchain even after the initial setup succeeded (#31915).
     pub fn surface_needs_configure(&self) -> bool {
-        self.surface_unconfigured
+        self.surface_unconfigured || self.configure_failed
     }
 
+    /// Configures the window surface again. One that fails is still the one
+    /// wgpu configured before, which acquisition reports as a validation error.
     fn configure_surface(&mut self) {
         self.frame_gen.stop_to_configure();
         if self.frame_gen.surface_busy() {
@@ -7433,9 +7435,6 @@ impl Renderer {
             &self.device_lost,
         );
         self.configure_failed = configured.is_err();
-        if cfg!(windows) {
-            self.surface_unconfigured = self.configure_failed;
-        }
         if let Err(e) = configured {
             log::warn!("Horizon renderer: the window surface did not configure ({e})");
             self.frame_gen.refused = true;
@@ -7495,7 +7494,7 @@ impl Renderer {
         self.active_backend()
     }
     /// The API displayed in settings, including a software adapter's backend.
-    fn active_backend(&self) -> Option<GraphicsApi> {
+    pub fn active_backend(&self) -> Option<GraphicsApi> {
         match self.info.backend {
             wgpu::Backend::Vulkan => Some(GraphicsApi::Vulkan),
             wgpu::Backend::Dx12 => Some(GraphicsApi::Dx12),
@@ -8485,7 +8484,6 @@ impl Renderer {
                 return self.refuse(NotDrawn::Unconfigured);
             }
             self.surface_unconfigured = false;
-            self.configure_failed = false;
         }
         laps.lap("r_prepare");
         // Frame generation: its present thread acquires and presents, this frame draws

@@ -1241,6 +1241,18 @@ impl Loading {
         self.menu.key_synthetic = was;
     }
 
+    /// Losing focus or replacing the window can swallow key and mouse releases.
+    pub(super) fn release_menu_input(&mut self) {
+        self.menu.release_keys();
+        self.menu.dragging = false;
+        if let Some(title) = &mut self.menu.title {
+            title.release();
+            title.release_field();
+        }
+        let events = self.menu.options.release();
+        self.menu_option_events(events);
+    }
+
     pub(super) fn menu_event(
         &mut self,
         event_loop: &dyn EventLoopCtl,
@@ -1318,17 +1330,7 @@ impl Loading {
                         .drop_pack(path, &gui.atlas, (batch.width, batch.height));
                 }
             }
-            WindowEvent::Focused(false) => {
-                self.menu.modifiers = ModifiersState::empty();
-                self.menu.physical_keys.clear();
-                self.menu.dragging = false;
-                if let Some(title) = &mut self.menu.title {
-                    title.release();
-                    title.release_field();
-                }
-                let events = self.menu.options.release();
-                self.menu_option_events(events);
-            }
+            WindowEvent::Focused(false) => self.release_menu_input(),
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && self.menu.pending.is_some() =>
             {

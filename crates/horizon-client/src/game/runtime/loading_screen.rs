@@ -150,10 +150,25 @@ fn recovery_apis(
     Ok(((api != GraphicsApi::Auto).then_some(api), fallback))
 }
 
+/// DX12's adapter search stops at WARP. Auto may have reached DX12
+/// inside a different request and failed only when applying VSync.
+fn after_failed_attempt(
+    picked: GraphicsApi,
+    requested: GraphicsApi,
+    opened: Option<GraphicsApi>,
+) -> Option<GraphicsApi> {
+    (picked == GraphicsApi::Auto && opened.unwrap_or(requested) == GraphicsApi::Dx12)
+        .then_some(GraphicsApi::OpenGl)
+}
+
 /// The boot window starts borderless. Check the requested mode even if
 /// the driver reset Windows to the desktop before we saw the loss.
+fn exclusive_start(settings: &Settings, os: &str) -> bool {
+    os == "windows" && settings.fullscreen && settings.file.bool("exclusiveFullscreen")
+}
+
 fn leave_exclusive(settings: &mut Settings, os: &str) -> bool {
-    if os != "windows" || !settings.fullscreen || !settings.file.bool("exclusiveFullscreen") {
+    if !exclusive_start(settings, os) {
         return false;
     }
     settings.fullscreen = false;
@@ -396,24 +411,30 @@ impl Loading {
             stop_for_error(event_loop);
         }
     }
-    /// Rebuilds the renderer on a new device after its own was lost, as `Game::recover_device`
-    /// does once the game runs.
-    fn recover_device(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+    /// A redraw can arrive before about_to_wait gets a chance to rebuild.
+    fn needs_recovery(&self) -> bool {
         let Some(renderer) = &self.renderer else {
-            return Ok(());
+            return false;
         };
+        if renderer.device_lost() {
+            return true;
+        }
+        let exclusive = exclusive_start(&self.settings, std::env::consts::OS);
         // Exercise the real recovery path once, after the menu applied Exclusive.
-        let exclusive = cfg!(windows)
-            && self.settings.fullscreen
-            && self.settings.file.bool("exclusiveFullscreen");
         let force_loss = exclusive
             && self.device_recoveries == 0
             && self.gui.is_some()
             && std::env::var("HORIZON_TEST_LOSE_DEVICE").as_deref() == Ok("1");
-        let failed_surface = cfg!(windows)
-            && (exclusive || self.device_recoveries > 0)
-            && renderer.surface_needs_configure();
-        if !force_loss && !renderer.device_lost() && !failed_surface {
+        force_loss
+            || (cfg!(windows)
+                && (exclusive || self.device_recoveries > 0)
+                && renderer.surface_needs_configure())
+    }
+
+    /// Rebuilds the renderer on a new device after its own was lost, as `Game::recover_device`
+    /// does once the game runs.
+    fn recover_device(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        if !self.needs_recovery() {
             return Ok(());
         }
         // Drop the old surface and device before opening another on this window, and the textures
@@ -460,10 +481,16 @@ impl Loading {
             .clone()
             .ok_or("no window for graphics recovery")?;
         if leave_exclusive(&mut self.settings, std::env::consts::OS) {
-            old_window.set_fullscreen(None);
             self.settings.save(&Game::options_path());
             self.menu.left_exclusive = true;
             log::warn!("Horizon: leaving exclusive fullscreen after graphics device loss");
+            // winit asserts that Windows restored the display mode. On this
+            // event-loop thread the call is synchronous, even during a reset.
+            if let Err(e) = horizon_client::crash::contain(|| old_window.set_fullscreen(None)) {
+                log::warn!(
+                    "Horizon: could not restore the display mode ({e}); opening a new window"
+                );
+            }
         }
         let picked = self.settings.horizon.effective_api().with_env();
         let (preferred, fallback) = recovery_apis(self.device_recoveries, lost, picked)?;
@@ -487,13 +514,14 @@ impl Loading {
             };
             create_window(event_loop, size, fullscreen, options.offscreen)
         };
-        let mut attempt = |api| -> Result<Renderer> {
+        let mut checked = |api| {
+            let next = |opened| after_failed_attempt(picked, api, opened);
             // A lost swapchain can still own the old HWND (#25592). After
             // Exclusive, start each attempt on a clean window (#31915).
             #[cfg(windows)]
             let window = {
                 let current = if fresh {
-                    recreate()?
+                    recreate().map_err(|e| (None, e))?
                 } else {
                     old_window.clone()
                 };
@@ -501,11 +529,13 @@ impl Loading {
             };
             #[cfg(not(windows))]
             let window = old_window.clone().into();
-            let mut renderer = build(self, window, api)?;
-            // VSync can reconfigure the swapchain after device selection.
+            let mut renderer = build(self, window, api).map_err(|e| (next(None), e))?;
             renderer.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
             if cfg!(windows) && (renderer.surface_needs_configure() || renderer.device_lost()) {
-                return Err("the recovered graphics device cannot present to the window".into());
+                return Err((
+                    next(renderer.active_backend()),
+                    "the recovered graphics device cannot present to the window".into(),
+                ));
             }
             Ok(renderer)
         };
@@ -515,27 +545,29 @@ impl Loading {
             &DEVICE_RECOVERY_RETRY_DELAYS,
             std::thread::sleep,
             Renderer::graphics_api,
-            &mut attempt,
+            &mut checked,
         );
-        // On Auto's second loss DX12's adapter search stops at WARP.
-        // If neither can present, give OpenGL its turn too.
         let renderer = match renderer {
-            Err(e) if fresh && picked == GraphicsApi::Auto && fallback == GraphicsApi::Dx12 => {
-                log::warn!("Horizon: DirectX 12 recovery failed ({e}); trying OpenGL");
-                attempt(GraphicsApi::OpenGl)?
+            Err((Some(next), e)) if fresh => {
+                log::warn!(
+                    "Horizon: DirectX 12 recovery failed ({e}); trying {}",
+                    next.name()
+                );
+                checked(next)
             }
-            result => result?,
-        };
+            result => result,
+        }
+        .map_err(|(_, e)| e)?;
         let window = renderer
             .surface_window()
             .cloned()
             .ok_or("loading renderer lost its window")?;
-        if window.id() != old_window.id() {
-            self.fullscreen = horizon_client::window::FullscreenState::new(fullscreen);
-            // The old window's key releases don't arrive any more.
-            self.menu.release_keys();
-        }
+        let replaced = window.id() != old_window.id();
         self.window = Some(window);
+        if replaced {
+            self.fullscreen = horizon_client::window::FullscreenState::new(fullscreen);
+            self.release_menu_input();
+        }
         Ok(renderer)
     }
 
@@ -570,6 +602,11 @@ impl Loading {
         self.title_drawn = false;
         horizon_client::ui_theme::reset_atlas();
         self.apply_menu_settings();
+        // Recovery uses the bundle above. Reusing the failed surface here
+        // could leave a fatal artwork error even after recovery succeeds.
+        if self.needs_recovery() {
+            return;
+        }
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -675,6 +712,9 @@ impl Loading {
         event_loop.set_control_flow(ControlFlow::Poll);
     }
     pub(super) fn draw(&mut self) {
+        if self.needs_recovery() {
+            return;
+        }
         let Some(size) = self
             .renderer
             .as_ref()
@@ -1079,6 +1119,19 @@ mod tests {
         let mut borderless = Settings::from_file(OptionsFile::parse("fullscreen:true\n"));
         assert!(!leave_exclusive(&mut borderless, "windows"));
         assert!(borderless.fullscreen);
+    }
+
+    #[test]
+    fn auto_can_reach_dx12_on_the_first_loss_and_fail_after_opening() {
+        use GraphicsApi::{Auto, Dx12, OpenGl, Vulkan};
+        let (_, fallback) = recovery_apis(0, Some(Vulkan), Auto).unwrap();
+        assert_eq!(
+            after_failed_attempt(Auto, fallback, Some(Dx12)),
+            Some(OpenGl)
+        );
+        assert_eq!(after_failed_attempt(Auto, fallback, Some(OpenGl)), None);
+        assert_eq!(after_failed_attempt(Auto, Dx12, None), Some(OpenGl));
+        assert_eq!(after_failed_attempt(Dx12, Dx12, Some(Dx12)), None);
     }
 
     #[test]
