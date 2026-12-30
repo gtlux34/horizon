@@ -969,7 +969,7 @@ impl Game<'_> {
         let _appearance = self.mod_render_appearance(m, true, alpha as f32);
         // The colour of its own model as a mod's `render_living_tint` gave it.
         let _tint = self.mod_render_tint(m, true, alpha as f32);
-        let _model_posed = self.mod_model_posed_scope(true);
+        let _model_posed = self.mod_model_posed_scope(&m.kind.id, true);
         // The mods' layers' posed parts, kept from the draw below while they want them.
         let mut parts = None;
         let layer_plan = self.entity_layer_plan(m);
@@ -1215,7 +1215,7 @@ impl Game<'_> {
         // visibility hides body parts, leaving the head and its layers.
         let body = self.own_body_visible() || self.spectator();
         let (data, armour) = (self.res.mob_data(), self.player_armor_layers());
-        let _model_posed = self.mod_model_posed_scope(true);
+        let _model_posed = self.mod_model_posed_scope(&m.kind.id, true);
         let dynamic_skin = m
             .skin
             .as_deref()
