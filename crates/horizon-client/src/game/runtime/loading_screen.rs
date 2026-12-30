@@ -150,15 +150,19 @@ fn recovery_apis(
     Ok(((api != GraphicsApi::Auto).then_some(api), fallback))
 }
 
-/// DX12's adapter search stops at WARP. Auto may have reached DX12
-/// inside a different request and failed only when applying VSync.
+/// A device can open under Auto and then fail when applying VSync.
+/// Continue after the backend that actually opened, including WARP.
 fn after_failed_attempt(
     picked: GraphicsApi,
     requested: GraphicsApi,
     opened: Option<GraphicsApi>,
-) -> Option<GraphicsApi> {
-    (picked == GraphicsApi::Auto && opened.unwrap_or(requested) == GraphicsApi::Dx12)
-        .then_some(GraphicsApi::OpenGl)
+) -> &'static [GraphicsApi] {
+    use GraphicsApi::{Auto, Dx12, OpenGl, Vulkan};
+    match (picked, opened.unwrap_or(requested)) {
+        (Auto, Vulkan | Auto) => &[Dx12, OpenGl],
+        (Auto, Dx12) => &[OpenGl],
+        _ => &[],
+    }
 }
 
 /// The boot window starts borderless. Check the requested mode even if
@@ -521,7 +525,7 @@ impl Loading {
             #[cfg(windows)]
             let window = {
                 let current = if fresh {
-                    recreate().map_err(|e| (None, e))?
+                    recreate().map_err(|e| (&[] as &[GraphicsApi], e))?
                 } else {
                     old_window.clone()
                 };
@@ -539,7 +543,7 @@ impl Loading {
             }
             Ok(renderer)
         };
-        let renderer = recover_renderer_with_retry(
+        let mut renderer = recover_renderer_with_retry(
             preferred,
             fallback,
             &DEVICE_RECOVERY_RETRY_DELAYS,
@@ -547,17 +551,16 @@ impl Loading {
             Renderer::graphics_api,
             &mut checked,
         );
-        let renderer = match renderer {
-            Err((Some(next), e)) if fresh => {
-                log::warn!(
-                    "Horizon: DirectX 12 recovery failed ({e}); trying {}",
-                    next.name()
-                );
-                checked(next)
+        if fresh && let Err((remaining, _)) = &renderer {
+            for &api in *remaining {
+                log::warn!("Horizon: windowed recovery failed; trying {}", api.name());
+                renderer = checked(api);
+                if renderer.is_ok() {
+                    break;
+                }
             }
-            result => result,
         }
-        .map_err(|(_, e)| e)?;
+        let renderer = renderer.map_err(|(_, e)| e)?;
         let window = renderer
             .surface_window()
             .cloned()
@@ -1122,16 +1125,18 @@ mod tests {
     }
 
     #[test]
-    fn auto_can_reach_dx12_on_the_first_loss_and_fail_after_opening() {
+    fn auto_moves_on_when_the_last_rebuild_opens_but_cannot_present() {
         use GraphicsApi::{Auto, Dx12, OpenGl, Vulkan};
-        let (_, fallback) = recovery_apis(0, Some(Vulkan), Auto).unwrap();
+        let (preferred, fallback) = recovery_apis(0, Some(Vulkan), Auto).unwrap();
+        assert_eq!(preferred, Some(Vulkan));
         assert_eq!(
-            after_failed_attempt(Auto, fallback, Some(Dx12)),
-            Some(OpenGl)
+            after_failed_attempt(Auto, fallback, Some(Vulkan)),
+            &[Dx12, OpenGl]
         );
-        assert_eq!(after_failed_attempt(Auto, fallback, Some(OpenGl)), None);
-        assert_eq!(after_failed_attempt(Auto, Dx12, None), Some(OpenGl));
-        assert_eq!(after_failed_attempt(Dx12, Dx12, Some(Dx12)), None);
+        assert_eq!(after_failed_attempt(Auto, fallback, Some(Dx12)), &[OpenGl]);
+        assert!(after_failed_attempt(Auto, fallback, Some(OpenGl)).is_empty());
+        assert_eq!(after_failed_attempt(Auto, Dx12, None), &[OpenGl]);
+        assert!(after_failed_attempt(Vulkan, Vulkan, Some(Vulkan)).is_empty());
     }
 
     #[test]

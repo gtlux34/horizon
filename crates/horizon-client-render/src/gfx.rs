@@ -7413,8 +7413,8 @@ impl Renderer {
         self.surface_unconfigured || self.configure_failed
     }
 
-    /// Configures the window surface again. One that fails is still the one
-    /// wgpu configured before, which acquisition reports as a validation error.
+    /// Reconfigure the existing window surface. DXGI can lose the swapchain
+    /// on failure, so Windows must retry before acquiring another frame.
     fn configure_surface(&mut self) {
         self.frame_gen.stop_to_configure();
         if self.frame_gen.surface_busy() {
@@ -8459,7 +8459,7 @@ impl Renderer {
             startup_step(format_args!("acquiring the first frame"));
             self.first_frame = FirstFrame::Submit;
         }
-        if self.surface_unconfigured
+        if (self.surface_unconfigured || (cfg!(windows) && self.configure_failed))
             && let Some(surface) = &self.surface
         {
             // Acquiring from it would panic: configure it again, or skip the
@@ -8481,9 +8481,26 @@ impl Renderer {
             )
             .is_err()
             {
+                // Like a second acquire Validation, reattach an existing
+                // surface once. Never acquire from a failed replacement.
+                if cfg!(windows)
+                    && self.configure_failed
+                    && !self.device_lost()
+                    && self.window.as_ref().is_some_and(|window| {
+                        let size = window.inner_size();
+                        size.width > 0 && size.height > 0 && window.is_minimized() != Some(true)
+                    })
+                {
+                    self.recreate_surface()?;
+                    if self.surface_unconfigured {
+                        return Err("the replacement window surface could not be configured".into());
+                    }
+                    self.configure_failed = false;
+                }
                 return self.refuse(NotDrawn::Unconfigured);
             }
             self.surface_unconfigured = false;
+            self.configure_failed = false;
         }
         laps.lap("r_prepare");
         // Frame generation: its present thread acquires and presents, this frame draws
