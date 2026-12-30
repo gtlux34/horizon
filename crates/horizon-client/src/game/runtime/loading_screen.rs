@@ -796,7 +796,6 @@ impl Loading {
                 previous,
                 prepared,
                 api,
-                settings.horizon.translucent_batching,
                 settings.vsync,
                 &settings.horizon,
                 shader_packs::picked_pack_shape(settings),
