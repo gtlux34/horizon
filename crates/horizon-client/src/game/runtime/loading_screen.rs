@@ -604,6 +604,13 @@ impl Loading {
         self.gui = Some(gui);
         self.title_drawn = false;
         horizon_client::ui_theme::reset_atlas();
+        // Release before applying VSync so the boot renderer keeps the requested
+        // mode for its replacement without rebuilding the outgoing swapchain.
+        if self.window.is_some()
+            && let Some(renderer) = &mut self.renderer
+        {
+            renderer.release_surface();
+        }
         self.apply_menu_settings();
         // Recovery uses the bundle above. Reusing the failed surface here
         // could leave a fatal artwork error even after recovery succeeds.
@@ -614,9 +621,6 @@ impl Loading {
             return;
         };
         let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-        if let Some(renderer) = &mut self.renderer {
-            renderer.release_surface();
-        }
         let bundle = self.gui.as_ref().expect("the menu bundle was just set");
         let _step = startup::step("renderer.title_artwork");
         match loading_renderer(
@@ -757,6 +761,7 @@ impl Loading {
         loaded: &mut Loaded,
     ) -> Result<WorldRendererTime> {
         let setup_at = Instant::now();
+        let prepare = startup::quiet_step("handoff.prepare_renderer");
         let options = self.options.as_ref().ok_or("loading already finished")?;
         let gui = self.gui.as_ref().ok_or("missing menu bundle")?;
         // Transfer the atlas with the surface. Any further loading frames use the
@@ -775,6 +780,7 @@ impl Loading {
         let prepared = textures
             .unwrap_or_else(|| prepare_renderer_textures(&loaded.pack))
             .with_atlas(atlas);
+        drop(prepare);
         let renderer_at = Instant::now();
         let api = self.settings.horizon.effective_api();
         let display = previous
@@ -826,6 +832,7 @@ impl Loading {
         );
         self.renderer = Some(renderer);
         let build_time = renderer_at.elapsed();
+        let _release = startup::quiet_step("handoff.release_renderer");
         drop(previous);
         Ok(WorldRendererTime {
             total: setup_at.elapsed(),
@@ -853,6 +860,7 @@ impl Loading {
         let window = self.window.clone().ok_or("window closed")?;
         let renderer = self.renderer.take().ok_or("missing world renderer")?;
         // Audio is created on the main thread, after the core is ready.
+        let audio_step = startup::quiet_step("handoff.audio");
         let audio = if !options.execution_role.is_client() {
             Audio::silent(&loaded.pack.source)
         } else {
@@ -867,13 +875,16 @@ impl Loading {
                 self.settings.directional_audio(),
             )
         };
+        drop(audio_step);
         // The menu read its language from the prepared root alone (`set_root`) and
         // `load_resources` skips it on this path: read it again with the mods' layers, in the
         // language picked in the menu.
+        let language = startup::quiet_step("handoff.language");
         horizon_client::lang::set(horizon_client::lang::Language::load(
             &[&loaded.pack.source],
             &horizon_client::lang::code(),
         ));
+        drop(language);
         let pack_error = loaded.pack_error.or_else(|| self.pack_error.take());
         // The game borrows its shared resources for the process's lifetime,
         // like the single copy an integrated server would share.
@@ -900,6 +911,7 @@ impl Loading {
         };
         drop(game_step);
         let game_ms = game_at.elapsed().as_millis();
+        let menu = startup::quiet_step("handoff.menu");
         game.dynamic_textures
             .set_max_side(renderer.max_texture_side());
         game.renderer = Some(renderer);
@@ -913,20 +925,24 @@ impl Loading {
         if game.title.is_some() && game.options.benchmark.is_none() && !game.options.offscreen {
             super::graphics_tuning::ready_at_title(&self.vanilla_root, &game.settings);
         }
-        game.apply_settings();
+        drop(menu);
+        startup::quiet_time("handoff.apply_settings", || game.apply_settings());
         game.previous = Instant::now();
         // Minecraft.onGameLoadFinished: a start that made it this far is clean.
         game.settings.file.set(
             "startedCleanly",
             horizon_client::options_file::V::Bool(true),
         );
-        game.settings.save(&Game::options_path());
+        startup::quiet_time("handoff.save_settings", || {
+            game.settings.save(&Game::options_path())
+        });
         log::info!(
             "Horizon: startup handoff {} ms (renderer {} ms, start_game {} ms)",
             (handoff_at.elapsed() + timing.total).as_millis(),
             timing.renderer.as_millis(),
             game_ms
         );
+        let _app = startup::quiet_step("handoff.build_app");
         Ok(Some(app_hook::app_for(game)))
     }
 }
@@ -954,7 +970,14 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match self {
-            App::Loading(loading) => loading.window_event(event_loop, id, event),
+            App::Loading(loading) => {
+                let _resize = if matches!(event, WindowEvent::Resized(_)) {
+                    startup::quiet_step("loading.resize")
+                } else {
+                    None
+                };
+                loading.window_event(event_loop, id, event);
+            }
             App::Ready(game) => game.window_event(event_loop, id, event),
         }
     }
@@ -998,7 +1021,10 @@ impl ApplicationHandler for App {
         };
         match step {
             Step::Waiting => {}
-            Step::Ready(game) => *self = App::Ready(game),
+            Step::Ready(game) => {
+                let _release = startup::quiet_step("handoff.release_loading");
+                *self = App::Ready(game);
+            }
             Step::Done => event_loop.exit(),
             Step::Failed(e) => {
                 if let App::Loading(loading) = self {

@@ -159,6 +159,25 @@ impl Renderer {
                 .insert_marked(key, section, mesh.bounds, marked);
         }
     }
+    /// Moves the pages whose larger buffer a worker finished (`arena::Ahead`).
+    pub(super) fn grow_arenas_ahead(&mut self) {
+        let arenas = [
+            Some(&mut self.arena),
+            self.translucent_arena.as_mut(),
+            Some(&mut self.sorted_indices),
+        ];
+        for arena in arenas.into_iter().flatten() {
+            if arena.ahead_ready() {
+                let encoder = self.section_copies.get_or_insert_with(|| {
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("Section uploads"),
+                        })
+                });
+                arena.grow_ahead(&self.device, encoder);
+            }
+        }
+    }
     pub(super) fn upload_mesh(&mut self, mesh: &SectionMesh, uv_steps: u16) -> Option<SectionGpu> {
         let solid = (mesh.solid.len() / 4) as u32;
         let translucent = (mesh.translucent.len() / 4) as u32;
@@ -1212,14 +1231,18 @@ impl Renderer {
             flat.set_translucent_page_vertices(arena.page_vertices());
         }
     }
-    /// Only opt-in greedy meshes can omit the pack's per-block solid sources, and
-    /// only when Horizon draws all the terrain. GLSL cannot decode repeated UVs.
+    /// GLSL cannot decode repeated UVs. Only opt-in greedy meshes can drop solid
+    /// sources, and only if neither camera has a pack program for the solid list.
+    /// `gbuffers_water` and `shadow_water` read the separate translucent sources.
     fn pack_needs_solid_sources(&self) -> bool {
         self.pack_post
             .as_ref()
             .and_then(|(_, post)| post.as_ref())
             .is_some_and(|post| {
-                !crate::mesher::greedy_meshing() || self.ray_scene.is_some() || post.reads_terrain()
+                !crate::mesher::greedy_meshing()
+                    || self.ray_scene.is_some()
+                    || post.has_terrain()
+                    || post.has_solid_shadow()
             })
     }
 
