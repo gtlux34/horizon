@@ -75,6 +75,7 @@ impl PartRegistrar {
             mod_hooks,
             arm_poses,
             structure_types,
+            pool_element_types,
             structure_candidates,
             structure_placement_types,
             dimensions,
